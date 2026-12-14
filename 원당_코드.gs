@@ -367,6 +367,11 @@ function shouldHoldUntilTuesday(now) {
 //  ① HTML 반환
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 function doGet(e) {
+  // 🧹 26-12-14 주류 발송실패 표시 — 12/13·12/14 두 줄만 (함수 안에 범위 못 박음 · 지우지 않음)
+  if (e && e.parameter && e.parameter.action === 'liqfail') {
+    const r = e.parameter.apply === '1' ? 주류실패_적용() : 주류실패_미리보기();
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, apply: e.parameter.apply === '1', rows: r })).setMimeType(ContentService.MimeType.JSON);
+  }
   // 📞 번호가 스크립트 속성에 있나 — 개수만 (26-10-15)
   if (e && e.parameter && e.parameter.action === 'phonesok') {
     const v = 번호표_();
@@ -762,7 +767,7 @@ function handleFoodOrder(data) {
   const 문자로 = msgs.filter(function (m) { return 앱업체.indexOf(m.supplier) < 0; });
 
   // 스프레드시트 기록 (즉시 / 예약 모두)
-  logFoodOrderToSheet(dateStr, msgs, delayed && 문자로.length > 0);
+  const 기록줄 = logFoodOrderToSheet(dateStr, msgs, delayed && 문자로.length > 0) || {};
   msgs = 문자로;
   if (!msgs.length) return jsonResponse({ ok: true, app: true });
 
@@ -797,7 +802,7 @@ function handleFoodOrder(data) {
 
       const r = sendFoodSms(phone, m.body, m.channel);
       results.push({ supplier: m.supplier, ok: r.ok, channel: m.channel });
-      if (!r.ok) 실패.push(m.supplier + ': ' + r.message);
+      if (!r.ok) { 실패.push(m.supplier + ': ' + r.message); 발송실패표시_(기록줄[m.supplier]); }
     });
 
     if (실패.length) {
@@ -1201,16 +1206,52 @@ function logFoodOrderToSheet(dateStr, msgs, delayed) {
     }
     if (String(sheet.getRange(1, 7).getValue() || '') === '') sheet.getRange(1, 7).setValue('시각');   // 26-10-26 직원앱 홈 「몇 시에」
     const 시각 = Utilities.formatDate(new Date(), 'Asia/Seoul', 'HH:mm');
+    const 줄 = {};
     msgs.forEach(function(m) {
       sheet.appendRow([
         dateStr, BRANCH, m.supplier,
         (m.items ? m.items.join(', ') : m.body), m.channel,
         delayed ? '예약(화20:30)' : '즉시', 시각,
       ]);
+      줄[m.supplier] = sheet.getLastRow();
     });
+    return 줄;
   } catch (err) {
     console.log('식자재 시트 기록 오류: ' + err.message);
+    return {};
   }
+}
+
+/* 📵 26-12-14 문자가 실패한 발주 줄 — I칸 「발송실패」 (지우지 않음)
+   사장님 「주류 주문시 손익계산서에 자동 반영 … 전송 실패하더라도 데이터에 쌓이지 않나?」 → 쌓였음 (12/13 410,900)
+   손익 syncLiquorCosts 가 I칸 「발송실패」 줄은 원가에서 뺌 · 다시 보내 성공하면 새 줄이 생겨 그것만 잡힘 */
+function 발송실패표시_(줄번호) {
+  try {
+    if (!줄번호) return;
+    const sh = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetByName(CONFIG.FOOD.SHEET_NAME);
+    if (String(sh.getRange(1, 9).getValue() || '') === '') sh.getRange(1, 9).setValue('발송');
+    sh.getRange(줄번호, 9).setValue('발송실패');
+  } catch (e) { console.log('발송실패 표시 못 함: ' + e.message); }
+}
+
+/* 🧹 12/13·12/14 원당 주류 — 문자 길이(100바이트) 때문에 업체에 안 간 두 줄 표시 (한 번만 · 범위 못 박음)
+   _미리보기 = 읽기만 · _적용 = I칸에 「발송실패」 (이미 적혀 있으면 그대로) */
+function 주류실패_찾기_() {
+  const sh = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetByName(CONFIG.FOOD.SHEET_NAME);
+  const v = sh.getDataRange().getValues(), out = [];
+  for (let i = 1; i < v.length; i++) {
+    const d = String(v[i][0]), 내용 = String(v[i][3]);
+    if (!/^26\.12\.1[34]/.test(d) || String(v[i][2]).trim() !== '주류') continue;   // 🔴 12/13·12/14 주류만
+    if (내용.replace(/\s+/g, '') !== '참이슬후래쉬3,처음처럼1,새로1,진로1,카스5,테라1,켈리1,복분자1') continue;
+    out.push({ 줄: i + 1, 날짜: d, 시각: String(v[i][6] || ''), 내용: 내용, 지금: String(v[i][8] || '') });
+  }
+  return out;
+}
+function 주류실패_미리보기() { const r = 주류실패_찾기_(); console.log(JSON.stringify(r)); return r; }
+function 주류실패_적용() {
+  const r = 주류실패_찾기_().filter(function (x) { return x.지금 !== '발송실패'; });
+  r.forEach(function (x) { 발송실패표시_(x.줄); });
+  return r;
 }
 
 
