@@ -367,11 +367,7 @@ function shouldHoldUntilTuesday(now) {
 //  ① HTML 반환
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 function doGet(e) {
-  // 🧹 26-12-14 주류 발송실패 표시 — 12/13·12/14 두 줄만 (함수 안에 범위 못 박음 · 지우지 않음)
-  if (e && e.parameter && e.parameter.action === 'liqfail') {
-    const r = e.parameter.apply === '1' ? 주류실패_적용() : 주류실패_미리보기();
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, apply: e.parameter.apply === '1', rows: r })).setMimeType(ContentService.MimeType.JSON);
-  }
+  // 🔐 26-12-27 liqfail 주소 닫음 (한 번 쓰고 끝난 정리 · 로그인 없이 열려 있었음 · 함수는 남김)
   // 📞 번호가 스크립트 속성에 있나 — 개수만 (26-10-15)
   if (e && e.parameter && e.parameter.action === 'phonesok') {
     const v = 번호표_();
