@@ -406,8 +406,9 @@ function doGet(e) {
 //  ② POST 수신
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 function doPost(e) {
+  let data = null;
   try {
-    const data = JSON.parse(e.postData.contents);
+    data = JSON.parse(e.postData.contents);
     if (data.type === 'order')      return handleOrder(data);
     if (data.type === 'stock')      return handleStock(data);
     if (data.type === 'food_order') return handleFoodOrder(data); // [v2.0]
@@ -415,6 +416,7 @@ function doPost(e) {
     return jsonResponse({ ok: false, message: '알 수 없는 type' });
   } catch (err) {
     console.log('doPost 오류: ' + err.message);
+    같은것풀기_(data);
     return jsonResponse({ ok: false, message: err.message });
   }
 }
@@ -649,8 +651,11 @@ function 방금같은것_(종류, data) {
   const cache = CacheService.getScriptCache();
   if (cache.get(key)) return true;
   cache.put(key, '1', 180);
+  data._dup = key;   // 처리 못 했으면 같은것풀기_ 로 풀어 줌
   return false;
 }
+/* 🔓 26-12-29 처리하다 오류가 났거나 업체 카톡이 거절됐으면 표시를 풂 — 안 풀면 3분 안에 다시 눌러도 「이미 들어감」이 됨 (거짓 보냄) */
+function 같은것풀기_(data) { try { if (data && data._dup) CacheService.getScriptCache().put(data._dup, '', 1); } catch (e) {} }
 /** 같은 날 원당점 앞 줄에 「대체됨」 — 고친 수만 돌려줌 (백석 앞줄대체_ 와 같음 · 지점만 원당점) */
 function 앞줄대체_(시트이름, dateStr, 상태열) {
   const sheet = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetByName(시트이름);
@@ -730,6 +735,10 @@ function 중복인가_(supplier, body) {
   }
 }
 
+/* 🔓 26-12-29 문자 회사가 거절한 것 = 확실히 안 감 → 표시를 풂. 안 풀면 10분 안에 다시 눌러도 「이미 나감」이 되고 문자는 안 감 (거짓 보냄)
+   ⚠️ 답을 못 받은 것(모름)은 갔을 수도 있어 풀지 않음 (9/17 주류 6통) */
+function 중복풀기_(supplier) { try { PropertiesService.getScriptProperties().setProperty('최근발송_' + supplier, JSON.stringify({ body: '', at: 0 })); } catch (e) {} }
+
 function handleFoodOrder(data) {
   let msgs      = data.messages || [];
   const now     = new Date();
@@ -760,12 +769,18 @@ function handleFoodOrder(data) {
        백석에서 「원당에 보냄」 누르면 {type:'baek_done'} → H칸 「완료 MM/dd HH:mm」 */
   const 앱업체 = ['백석'];
   msgs.forEach(function (m) { if (앱업체.indexOf(m.supplier) >= 0) m.channel = '앱'; });
+  // 🔴 26-12-29 같은 것 막기를 **기록하기 전에** — 전에는 문자는 막아도 기록이 두 줄 남아 손익 주류값이 두 번 잡혔음
+  const 건너뜀 = [], 전부 = msgs;
+  msgs = msgs.filter(function (m) { if (중복인가_(m.supplier, m.body)) { 건너뜀.push(m.supplier); return false; } return true; });
+  const 결과앞 = 전부.filter(function (m) { return 건너뜀.indexOf(m.supplier) >= 0; }).map(function (m) { return { supplier: m.supplier, ok: true, skipped: true }; })
+    .concat(msgs.filter(function (m) { return 앱업체.indexOf(m.supplier) >= 0; }).map(function (m) { return { supplier: m.supplier, ok: true, channel: '앱' }; }));
+  if (!msgs.length) return jsonResponse({ ok: true, results: 결과앞, skipped: 건너뜀 });
   const 문자로 = msgs.filter(function (m) { return 앱업체.indexOf(m.supplier) < 0; });
 
   // 스프레드시트 기록 (즉시 / 예약 모두)
   const 기록줄 = logFoodOrderToSheet(dateStr, msgs, delayed && 문자로.length > 0) || {};
   msgs = 문자로;
-  if (!msgs.length) return jsonResponse({ ok: true, app: true });
+  if (!msgs.length) return jsonResponse({ ok: true, app: true, results: 결과앞, skipped: 건너뜀 });
 
   if (delayed && scheduleFoodTrigger(now)) {
     // 월·화 발주 → 화요일 20:30 예약
@@ -777,28 +792,21 @@ function handleFoodOrder(data) {
   } else {
     // [v2.2] 예약 시각(화요일 20:30)이 이미 지났으면 모아둘 이유가 없다 → 즉시 발송
     // 즉시 발송
-    const results = [];
+    const results = 결과앞;
     const 실패   = [];
-    const 건너뜀 = [];
     msgs.forEach(function(m) {
       const phone = String(CONFIG.FOOD.PHONES[m.supplier] || '').replace(/-/g, '');   // 🔴 26-10-15 등록 번호만 (화면이 보낸 번호 무시 · 보안 3-①)
       if (!phone) {
         console.log(m.supplier + ' 전화번호 없음 → skip');
         results.push({ supplier: m.supplier, ok: false, message: '전화번호 없음' });
         실패.push(m.supplier + ': 전화번호 없음');
-        return;
-      }
-
-      // ⚠️ 방금 같은 걸 보냈으면 안 보냅니다. 화면이 실패로 보여 또 눌렀을 때입니다.
-      if (중복인가_(m.supplier, m.body)) {
-        건너뜀.push(m.supplier);
-        results.push({ supplier: m.supplier, ok: true, skipped: true, channel: m.channel });
+        중복풀기_(m.supplier); 발송실패표시_(기록줄[m.supplier]);
         return;
       }
 
       const r = sendFoodSms(phone, m.body, m.channel);
       results.push({ supplier: m.supplier, ok: r.ok, channel: m.channel });
-      if (!r.ok) { 실패.push(m.supplier + ': ' + r.message); 발송실패표시_(기록줄[m.supplier]); }
+      if (!r.ok) { 실패.push(m.supplier + ': ' + r.message); 발송실패표시_(기록줄[m.supplier]); if (!r.모름) 중복풀기_(m.supplier); }
     });
 
     if (실패.length) {
@@ -1075,7 +1083,7 @@ function sendAlimtalk(to, templateId, variables) {
 
   } catch (err) {
     console.log('알림톡 예외: ' + err.message);
-    return { ok: false, error: err.message };
+    return { ok: false, 모름: true, error: err.message };   // 모름 = 거절이 아니라 답을 못 받음 (갔을 수도 있음)
   }
 }
 
@@ -1119,7 +1127,7 @@ function sendSms(to, text, type) {
     return { ok: true };
   } catch (err) {
     console.log('SMS 예외: ' + err.message);
-    return { ok: false, message: err.message };
+    return { ok: false, 모름: true, message: err.message };   // 모름 = 거절이 아니라 답을 못 받음 (갔을 수도 있음 → 같은 것 막기를 풀지 않음)
   }
 }
 
@@ -1156,13 +1164,13 @@ function 발주기록_() {
   const 오늘키 = formatDate(biz), 어제키 = formatDate(어제), out = { ok: true, today: 오늘키, yesterday: 어제키, 오늘: [], 어제: [] };
   const sheet = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetByName(CONFIG.FOOD.SHEET_NAME);
   if (!sheet || sheet.getLastRow() < 2) return out;
-  const n = Math.min(400, sheet.getLastRow() - 1), v = sheet.getRange(sheet.getLastRow() - n + 1, 1, n, 7).getValues();
+  const n = Math.min(400, sheet.getLastRow() - 1), v = sheet.getRange(sheet.getLastRow() - n + 1, 1, n, 9).getValues();   // I칸 「발송실패」
   v.forEach(function (r) {
     const d = (r[0] instanceof Date) ? formatDate(r[0]) : String(r[0]).trim();
     const 칸 = d === 오늘키 ? out.오늘 : d === 어제키 ? out.어제 : null;
     if (!칸 || String(r[1]).trim() !== BRANCH) return;
     const 시 = r[6] instanceof Date ? Utilities.formatDate(r[6], 'Asia/Seoul', 'HH:mm') : String(r[6] || '').trim();
-    칸.push({ supplier: String(r[2] || ''), items: String(r[3] || ''), at: 시 });
+    칸.push({ supplier: String(r[2] || ''), items: String(r[3] || ''), at: 시, fail: String(r[8] || '').indexOf('발송실패') >= 0 });
   });
   return out;
 }
